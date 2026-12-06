@@ -2,6 +2,12 @@ require "import"
 import "android.content.*"
 import "android.content.ClipData"
 import "android.speech.*"
+import "android.media.*"
+import "android.os.Build"
+import "android.os.ParcelFileDescriptor"
+import "java.io.FileOutputStream"
+import "java.lang.reflect.Array"
+import "java.lang.Byte"
 import "android.widget.*"
 import "android.os.Handler"
 import "android.os.Looper"
@@ -26,7 +32,7 @@ import "org.json.JSONObject"
 import "org.json.JSONArray"
 
 local konteks = this or service
-local CURRENT_VERSION = "v7.11"
+local CURRENT_VERSION = "v7.17"
 local UPDATE_URL = "https://raw.githubusercontent.com/novanblind/Dikte-suara/main/inputsuara.lua"
 
 local PREF_NAME = "translator_voice_config"
@@ -38,6 +44,7 @@ local PREF_KEY_TRANSLATE_ON = "translation_feature_enabled"
 local PREF_KEY_AUTO_TR_ON = "auto_translate_dialog_enabled"
 local PREF_KEY_AUTO_TR_LANG = "auto_translate_dialog_lang"
 local PREF_KEY_AUTO_PUNCT = "auto_punctuation_enabled"
+local PREF_KEY_CONTINUOUS = "continuous_microphone_enabled"
 
 -- 3 Model Groq aktif pendukung terjemahan teks bahasa Indonesia
 local GROQ_TRANSLATION_MODELS = {
@@ -108,6 +115,25 @@ local function saveAutoPunctEnabled(value)
         local sp = konteks.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         local editor = sp.edit()
         editor.putBoolean(PREF_KEY_AUTO_PUNCT, value and true or false)
+        editor.apply()
+    end)
+end
+
+-- Mikrofon aktif terus (bawaan: mati / tidak tercentang)
+local function isContinuousEnabled()
+    local enabled = false
+    pcall(function()
+        local sp = konteks.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        enabled = sp.getBoolean(PREF_KEY_CONTINUOUS, false)
+    end)
+    return enabled
+end
+
+local function saveContinuousEnabled(value)
+    pcall(function()
+        local sp = konteks.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        local editor = sp.edit()
+        editor.putBoolean(PREF_KEY_CONTINUOUS, value and true or false)
         editor.apply()
     end)
 end
@@ -754,6 +780,20 @@ function showMainMenu()
             end)
             layout.addView(cbPunct)
 
+            local cbContinuous = CheckBox(konteks)
+            cbContinuous.setText("Mikrofon aktif terus")
+            cbContinuous.setChecked(isContinuousEnabled())
+            pcall(function()
+                cbContinuous.setOnClickListener(View.OnClickListener({
+                    onClick = function(v)
+                        local on = cbContinuous.isChecked()
+                        saveContinuousEnabled(on)
+                        showToast(on and "Mikrofon aktif terus aktif" or "Mikrofon aktif terus nonaktif")
+                    end
+                }))
+            end)
+            layout.addView(cbContinuous)
+
             local cbTranslate = CheckBox(konteks)
             cbTranslate.setText("Fitur terjemahan")
             cbTranslate.setChecked(isTranslationEnabled())
@@ -842,6 +882,20 @@ function showMainMenu()
 end
 
 local recognizerInstance = nil
+local continuousActive = false
+local continuousStopping = false
+local streamActive = false
+local segmentReceived = false
+local streamUnavailable = false
+local audioRecorder = nil
+local audioReadPipe = nil
+local audioWritePipe = nil
+local audioRunning = false
+local voiceGeneration = 0
+local restartFailures = 0
+local lastInsertedText = ""
+local startListening
+local stopContinuousSpeech
 
 -- Tanda baca otomatis: jeda bicara dicatat dari hasil sementara (partial)
 local PAUSE_MS = 900
@@ -939,14 +993,41 @@ local function replaceWholeWord(text, target, replacement)
     return result .. text:sub(lastIndex)
 end
 
-local function destroyRecognizer()
-    _G._IS_SPEECH_ACTIVE = false
+local function stopAudioStream()
+    audioRunning = false
+    if audioRecorder then
+        local recorder = audioRecorder
+        audioRecorder = nil
+        pcall(function() recorder.stop() end)
+        pcall(function() recorder.release() end)
+    end
+    if audioWritePipe then
+        local pipe = audioWritePipe
+        audioWritePipe = nil
+        pcall(function() pipe.close() end)
+    end
+    if audioReadPipe then
+        local pipe = audioReadPipe
+        audioReadPipe = nil
+        pcall(function() pipe.close() end)
+    end
+    streamActive = false
+end
+
+local function destroyRecognizer(finalCleanup)
+    stopAudioStream()
     if recognizerInstance then
         pcall(function()
             recognizerInstance.cancel()
             recognizerInstance.destroy()
         end)
         recognizerInstance = nil
+    end
+    if finalCleanup ~= false then
+        continuousActive = false
+        continuousStopping = false
+        _G._IS_SPEECH_ACTIVE = false
+        _G._CONTINUOUS_SPEECH_ACTIVE = false
     end
 end
 
@@ -1197,7 +1278,7 @@ local function formatText(text)
 end
 
 -- Memasukkan teks langsung ke kolom input
-local function insertText(text, targetNode)
+local function insertText(text, targetNode, announce)
     text = text:gsub("%s+$", "")
     local handler = Handler(Looper.getMainLooper())
     handler.post(Runnable({
@@ -1210,14 +1291,16 @@ local function insertText(text, targetNode)
             end
 
             showToast(text)
-            if service and service.speak then
+            if announce == false then
+                lastInsertedText = text
+            elseif service and service.speak then
                 service.speak(text)
             end
         end
     }))
 end
 
-local function clearAllText()
+local function clearAllText(announce)
     local node = service.getEditText()
     if node then
         local args = Bundle()
@@ -1232,7 +1315,9 @@ local function clearAllText()
             service.insert(node, "")
         end
         showToast("Semua teks dihapus")
-        if service and service.speak then
+        if announce == false then
+            lastInsertedText = "Semua teks dihapus"
+        elseif service and service.speak then
             service.speak("Semua teks dihapus")
         end
     else
@@ -1633,22 +1718,73 @@ end
 ----------------------------------------------------------------
 -- Pengenal Suara (Speech Recognizer)
 ----------------------------------------------------------------
-local function startListening()
+local function scheduleRestart(delay)
+    local handler = Handler(Looper.getMainLooper())
+    local generation = voiceGeneration
+    handler.postDelayed(Runnable({
+        run = function()
+            if continuousActive and not continuousStopping and generation == voiceGeneration then
+                startListening(true)
+            end
+        end
+    }), delay or 300)
+end
+
+local function finishContinuous()
+    local text = lastInsertedText
+    lastInsertedText = ""
+    destroyRecognizer(true)
+    if service and service.speak then
+        service.speak(text ~= "" and text or "Input suara dihentikan")
+    end
+end
+
+function stopContinuousSpeech()
+    if not continuousActive then return end
+    continuousStopping = true
+    voiceGeneration = voiceGeneration + 1
+    local generation = voiceGeneration
     local handler = Handler(Looper.getMainLooper())
     handler.post(Runnable({
         run = function()
-            if recognizerInstance then
-                pcall(function()
-                    recognizerInstance.cancel()
-                    recognizerInstance.destroy()
-                end)
-                recognizerInstance = nil
+            if streamActive then
+                -- Menutup aliran audio mengakhiri sesi; hasil terakhir masuk lewat onSegmentResults.
+                stopAudioStream()
+            elseif recognizerInstance then
+                pcall(function() recognizerInstance.stopListening() end)
+            else
+                finishContinuous()
+                return
             end
+            handler.postDelayed(Runnable({
+                run = function()
+                    if continuousActive and continuousStopping and generation == voiceGeneration then
+                        finishContinuous()
+                    end
+                end
+            }), 4000)
+        end
+    }))
+end
+_G._STOP_CONTINUOUS_SPEECH = stopContinuousSpeech
 
-            recognizerInstance = SpeechRecognizer.createSpeechRecognizer(konteks)
-            local intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
+function startListening(isRestart)
+    local handler = Handler(Looper.getMainLooper())
+    handler.post(Runnable({
+        run = function()
+            if not isRestart then
+                continuousActive = isContinuousEnabled()
+                continuousStopping = false
+                streamUnavailable = false
+                restartFailures = 0
+                lastInsertedText = ""
+            end
+            _G._IS_SPEECH_ACTIVE = true
+            _G._CONTINUOUS_SPEECH_ACTIVE = continuousActive
+            voiceGeneration = voiceGeneration + 1
+            local generation = voiceGeneration
+            destroyRecognizer(false)
+            segmentReceived = false
 
             local voiceMode = getVoiceMode()
             local preferOffline
@@ -1657,28 +1793,176 @@ local function startListening()
             elseif voiceMode == "Offline" then
                 preferOffline = true
             else
-                -- Otomatis: ikuti ada atau tidaknya internet
                 preferOffline = not isConnected()
             end
-            intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
             sessionOffline = preferOffline
+
+            if preferOffline and Build.VERSION.SDK_INT >= 31
+                and SpeechRecognizer.isOnDeviceRecognitionAvailable(konteks) then
+                recognizerInstance = SpeechRecognizer.createOnDeviceSpeechRecognizer(konteks)
+            else
+                recognizerInstance = SpeechRecognizer.createSpeechRecognizer(konteks)
+            end
+            local intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
+
+            intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
             lastPartial = ""
             lastPartialAt = 0
             pauseAt = {}
 
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 10000)
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 20000)
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 10000)
             intent.putExtra("android.speech.extra.PROFANITY_FILTER", false)
+
+            -- Mikrofon aktif terus: rekam sendiri dan kirim alirannya tanpa batas waktu.
+            -- Sesi hanya berakhir bila aliran ditutup saat skrip dijalankan lagi.
+            local useStream = continuousActive and not streamUnavailable
+                and Build.VERSION.SDK_INT >= 33
+            if useStream then
+                local okStream = pcall(function()
+                    local pipe = ParcelFileDescriptor.createPipe()
+                    audioReadPipe = pipe[1]
+                    audioWritePipe = pipe[2]
+                    local minBuffer = AudioRecord.getMinBufferSize(16000,
+                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                    if minBuffer < 6400 then minBuffer = 6400 end
+                    audioRecorder = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                        16000, AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT, minBuffer)
+                    if audioRecorder.getState() ~= AudioRecord.STATE_INITIALIZED then
+                        error("AudioRecord tidak siap")
+                    end
+                    intent.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION,
+                        RecognizerIntent.EXTRA_AUDIO_SOURCE)
+                    intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audioReadPipe)
+                    intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                    intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING,
+                        AudioFormat.ENCODING_PCM_16BIT)
+                    intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+                end)
+                if okStream then
+                    streamActive = true
+                else
+                    streamUnavailable = true
+                    stopAudioStream()
+                end
+            end
+            if not streamActive then
+                intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 10000)
+                intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 20000)
+                intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 10000)
+            end
 
             local timeoutRunnable = Runnable({
                 run = function()
                     destroyRecognizer()
                 end
             })
-            handler.postDelayed(timeoutRunnable, 5000)
+            if not continuousActive then
+                handler.postDelayed(timeoutRunnable, 5000)
+            end
+
+            local function processResults(results, isSegment)
+                local matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                if matches and matches.size() > 0 then
+                    local spokenText = matches.get(0)
+                    if spokenText and spokenText:match("%S") then
+                        if isSegment then
+                            segmentReceived = true
+                            restartFailures = 0
+                        end
+                        return spokenText
+                    end
+                end
+                return nil
+            end
+
+            local function handleSpokenText(spokenText)
+                local targetNode = service.getEditText()
+
+                local cleanCmd = spokenText:lower():gsub("[%p]", ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+                
+                -- 1. Perintah suara hapus semua teks
+                if cleanCmd == "hapus semua" then
+                    clearAllText(not continuousActive)
+                    lastPartial = ""
+                    lastPartialAt = 0
+                    pauseAt = {}
+                    if not continuousActive then
+                        destroyRecognizer(true)
+                    elseif not streamActive and not continuousStopping then
+                        destroyRecognizer(false)
+                        scheduleRestart(250)
+                    end
+                    return
+                end
+
+                -- 2. Deteksi Perintah Terjemahan: [teks] terjemahkan [bahasa]
+                local cleanText = spokenText
+                local targetCode = nil
+                local lowerSpoken = spokenText:lower()
+
+                local lastS, lastE = nil, nil
+                local searchPos = 1
+                while true do
+                    local s, e = lowerSpoken:find("terjemahkan", searchPos, true)
+                    if s then
+                        lastS, lastE = s, e
+                        searchPos = e + 1
+                    else
+                        break
+                    end
+                end
+
+                if isTranslationEnabled() and lastS and lastS > 1 then
+                    local textBefore = spokenText:sub(1, lastS - 1)
+                    if textBefore:match("%S") then
+                        local textAfter = lowerSpoken:sub(lastE + 1)
+                        textAfter = textAfter:gsub("[%p]", " ")
+                        textAfter = textAfter:gsub("%s+", " ")
+                        textAfter = textAfter:gsub("^%s+", ""):gsub("%s+$", "")
+
+                        if languages[textAfter] then
+                            targetCode = languages[textAfter]
+                            cleanText = textBefore
+                        end
+                    end
+                end
+
+                -- Terjemahkan langsung: bila aktif dan tidak ada perintah "terjemahkan [bahasa]",
+                -- hasil ucapan diterjemahkan ke bahasa pilihan (bawaan Inggris)
+                if not targetCode and isAutoTranslateEnabled() then
+                    targetCode = getAutoTranslateLang()
+                end
+
+                -- Format tanda baca yang diucapkan
+                cleanText = formatText(cleanText)
+
+                -- Tanda baca otomatis (bila dicentang di menu)
+                if isAutoPunctEnabled() then
+                    local okP, hasilP = pcall(addPunct, cleanText)
+                    if okP and hasilP and hasilP ~= "" then cleanText = hasilP end
+                end
+
+                if targetCode then
+                    executeTranslation(cleanText, targetCode, function(translated)
+                        insertText(translated, targetNode, not continuousActive)
+                    end)
+                else
+                    insertText(cleanText, targetNode, not continuousActive)
+                end
+                lastPartial = ""
+                lastPartialAt = 0
+                pauseAt = {}
+                if not continuousActive then
+                    destroyRecognizer(true)
+                elseif not streamActive and not continuousStopping then
+                    destroyRecognizer(false)
+                    scheduleRestart(250)
+                end
+            end
 
             local listener = RecognitionListener({
                 onReadyForSpeech = function() end,
@@ -1690,80 +1974,55 @@ local function startListening()
                 onEndOfSpeech = function() end,
                 onError = function(error)
                     handler.removeCallbacks(timeoutRunnable)
-                    destroyRecognizer()
+                    if continuousStopping then
+                        finishContinuous()
+                    elseif continuousActive and (error == 6 or error == 7 or error == 8) then
+                        if streamActive and not segmentReceived then
+                            streamUnavailable = true
+                        end
+                        restartFailures = restartFailures + 1
+                        destroyRecognizer(false)
+                        if restartFailures <= 20 then
+                            scheduleRestart(error == 8 and 700 or 300)
+                        else
+                            destroyRecognizer(true)
+                            showToast("Input suara berhenti")
+                        end
+                    else
+                        destroyRecognizer(true)
+                    end
+                end,
+                onSegmentResults = function(results)
+                    handler.removeCallbacks(timeoutRunnable)
+                    local spokenText = processResults(results, true)
+                    if spokenText then handleSpokenText(spokenText) end
+                end,
+                onEndOfSegmentedSession = function()
+                    handler.removeCallbacks(timeoutRunnable)
+                    if continuousStopping then
+                        finishContinuous()
+                    elseif continuousActive then
+                        if not segmentReceived then streamUnavailable = true end
+                        destroyRecognizer(false)
+                        scheduleRestart(250)
+                    else
+                        destroyRecognizer(true)
+                    end
                 end,
                 onResults = function(results)
                     handler.removeCallbacks(timeoutRunnable)
-                    local matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    if matches and matches.size() > 0 then
-                        local spokenText = matches.get(0)
-                        local targetNode = service.getEditText()
-
-                        local cleanCmd = spokenText:lower():gsub("[%p]", ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-                        
-                        -- 1. Perintah suara hapus semua teks
-                        if cleanCmd == "hapus semua" then
-                            clearAllText()
-                            destroyRecognizer()
-                            return
-                        end
-
-                        -- 2. Deteksi Perintah Terjemahan: [teks] terjemahkan [bahasa]
-                        local cleanText = spokenText
-                        local targetCode = nil
-                        local lowerSpoken = spokenText:lower()
-
-                        local lastS, lastE = nil, nil
-                        local searchPos = 1
-                        while true do
-                            local s, e = lowerSpoken:find("terjemahkan", searchPos, true)
-                            if s then
-                                lastS, lastE = s, e
-                                searchPos = e + 1
-                            else
-                                break
-                            end
-                        end
-
-                        if isTranslationEnabled() and lastS and lastS > 1 then
-                            local textBefore = spokenText:sub(1, lastS - 1)
-                            if textBefore:match("%S") then
-                                local textAfter = lowerSpoken:sub(lastE + 1)
-                                textAfter = textAfter:gsub("[%p]", " ")
-                                textAfter = textAfter:gsub("%s+", " ")
-                                textAfter = textAfter:gsub("^%s+", ""):gsub("%s+$", "")
-
-                                if languages[textAfter] then
-                                    targetCode = languages[textAfter]
-                                    cleanText = textBefore
-                                end
-                            end
-                        end
-
-                        -- Terjemahkan langsung: bila aktif dan tidak ada perintah "terjemahkan [bahasa]",
-                        -- hasil ucapan diterjemahkan ke bahasa pilihan (bawaan Inggris)
-                        if not targetCode and isAutoTranslateEnabled() then
-                            targetCode = getAutoTranslateLang()
-                        end
-
-                        -- Format tanda baca yang diucapkan
-                        cleanText = formatText(cleanText)
-
-                        -- Tanda baca otomatis (bila dicentang di menu)
-                        if isAutoPunctEnabled() then
-                            local okP, hasilP = pcall(addPunct, cleanText)
-                            if okP and hasilP and hasilP ~= "" then cleanText = hasilP end
-                        end
-
-                        if targetCode then
-                            executeTranslation(cleanText, targetCode, function(translated)
-                                insertText(translated, targetNode)
-                            end)
-                        else
-                            insertText(cleanText, targetNode)
-                        end
+                    if streamActive then return end
+                    local spokenText = processResults(results, false)
+                    if spokenText then
+                        handleSpokenText(spokenText)
+                    elseif continuousActive and not continuousStopping then
+                        destroyRecognizer(false)
+                        scheduleRestart(300)
+                    elseif continuousStopping then
+                        finishContinuous()
+                    else
+                        destroyRecognizer(true)
                     end
-                    destroyRecognizer()
                 end,
                 onPartialResults = function(partialResults)
                     handler.removeCallbacks(timeoutRunnable)
@@ -1780,9 +2039,56 @@ local function startListening()
             })
 
             recognizerInstance.setRecognitionListener(listener)
+            if streamActive then
+                local recorder = audioRecorder
+                local writePipe = audioWritePipe
+                audioRunning = true
+                local okStart = pcall(function()
+                    recorder.startRecording()
+                    if recorder.getRecordingState() ~= AudioRecord.RECORDSTATE_RECORDING then
+                        error("AudioRecord gagal merekam")
+                    end
+                end)
+                if not okStart then
+                    streamUnavailable = true
+                    destroyRecognizer(false)
+                    scheduleRestart(250)
+                    return
+                end
+                Thread(Runnable({
+                    run = function()
+                        local out = nil
+                        pcall(function()
+                            out = FileOutputStream(writePipe.getFileDescriptor())
+                            local buffer = Array.newInstance(Byte.TYPE, 3200)
+                            while audioRunning and generation == voiceGeneration do
+                                local n = recorder.read(buffer, 0, 3200)
+                                if n and n > 0 then
+                                    out.write(buffer, 0, n)
+                                elseif n and n < 0 then
+                                    break
+                                end
+                            end
+                        end)
+                        if out then pcall(function() out.close() end) end
+                        pcall(function() writePipe.close() end)
+                    end
+                })).start()
+            end
             recognizerInstance.startListening(intent)
+            if streamActive and audioReadPipe then
+                local readPipe = audioReadPipe
+                audioReadPipe = nil
+                pcall(function() readPipe.close() end)
+            end
         end
     }))
+end
+
+-- Jalankan skrip lagi untuk menghentikan mikrofon aktif terus
+if _G._CONTINUOUS_SPEECH_ACTIVE and _G._STOP_CONTINUOUS_SPEECH then
+    _G._STOP_CONTINUOUS_SPEECH()
+    return true
 end
 
 -- Periksa ketersediaan kolom ketik di layar
